@@ -7,9 +7,29 @@
 
 // 值类型（struct/enum）如果所有存储属性都是 Sendable，自动满足 Sendable
 // Codable: 无关联值的 enum 和所有属性都是 Codable 的 struct 会自动合成
-enum BookReadState: Codable {
+enum BookReadState: Codable, Sendable {
     case unread
     case readed
+}
+
+nonisolated enum BookDownloadState: Codable, Sendable {
+    case waiting
+    case downloading
+    case downloaded
+    case failed
+    
+    // ✅ Swift6 核心修复：Equatable 脱离 MainActor 隔离
+//            nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+//                switch (lhs, rhs) {
+//                case (.waiting, .waiting),
+//                    (.downloading, .downloading),
+//                    (.downloaded, .downloaded),
+//                    (.failed, .failed):
+//                    return true
+//                default:
+//                    return false
+//                }
+//            }
 }
 
 struct Book: Sendable, Codable {
@@ -17,6 +37,8 @@ struct Book: Sendable, Codable {
     let bookCover: String
     let title: String
     var readState: BookReadState
+    var downloadProgress: Float = 0
+    var downloadState: BookDownloadState = .waiting
     
     static func mockBooks() -> [Book] {
         let titles = [
@@ -36,7 +58,9 @@ struct Book: Sendable, Codable {
                 id: "book_\(index + 1)",
                 bookCover: "https://picsum.photos/seed/book\(index + 1)/200/280",
                 title: title,
-                readState: .unread
+                readState: .unread,
+                downloadProgress: 0,
+                downloadState: .waiting
             )
         }
     }

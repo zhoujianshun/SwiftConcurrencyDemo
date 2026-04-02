@@ -7,6 +7,7 @@ import UIKit
 //   - async/await: 异步操作图书数据
 //   - Task: 管理异步任务
 //   - MainActor: UI 更新
+//   - AsyncStream: 模拟下载进度推送
 
 class BookStoreViewController: UIViewController {
     private let collectionView: UICollectionView
@@ -18,7 +19,7 @@ class BookStoreViewController: UIViewController {
 
     override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
         let layout = UICollectionViewFlowLayout()
-        layout.itemSize = CGSize(width: 110, height: 170)
+        layout.itemSize = CGSize(width: 110, height: 180)
         layout.minimumInteritemSpacing = 10
         layout.minimumLineSpacing = 12
         layout.sectionInset = UIEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
@@ -38,12 +39,12 @@ class BookStoreViewController: UIViewController {
         view.backgroundColor = .systemBackground
         title = "我的书架"
         setupUI()
+        setupDownloadCallbacks()
         log("📚 书架页面已加载")
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // 加载书架图书
         Task {
             await loadShelfBooks()
         }
@@ -102,6 +103,48 @@ class BookStoreViewController: UIViewController {
         ])
     }
 
+    // MARK: - Download Callbacks
+
+    private func setupDownloadCallbacks() {
+        Task {
+            await localBooksManager.setCallbacks(
+                onProgress: { [weak self] bookId, progress in
+//                    self 捕获问题：@Sendable 闭包中 [weak self] 捕获后在 Task { @MainActor in } 中使用 self? 被视为并发捕获 var。需要在闭包内先绑定 self。
+                    guard let self else { return }
+                    Task { @MainActor in
+                        self.handleProgressUpdate(bookId: bookId, progress: progress)
+                    }
+                },
+                onStateChanged: { [weak self] bookId, state in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        self.handleDownloadStateChanged(bookId: bookId, state: state)
+                    }
+                }
+            )
+        }
+    }
+
+    private func handleProgressUpdate(bookId: String, progress: Float) {
+        guard let index = shelfBooks.firstIndex(where: { $0.id == bookId }) else { return }
+        shelfBooks[index].downloadProgress = progress
+        let indexPath = IndexPath(item: index, section: 0)
+        if let cell = collectionView.cellForItem(at: indexPath) as? BookShelfCell {
+            cell.updateProgress(progress)
+        }
+    }
+
+    private func handleDownloadStateChanged(bookId: String, state: BookDownloadState) {
+        guard let index = shelfBooks.firstIndex(where: { $0.id == bookId }) else { return }
+        shelfBooks[index].downloadState = state
+        if state == .downloaded {
+            shelfBooks[index].downloadProgress = 1.0
+            log("⬇️ 《\(shelfBooks[index].title)》下载完成")
+        }
+        let indexPath = IndexPath(item: index, section: 0)
+        collectionView.reloadItems(at: [indexPath])
+    }
+
     // MARK: - Data
 
     private func loadShelfBooks() async {
@@ -111,7 +154,7 @@ class BookStoreViewController: UIViewController {
     }
 
     private func deleteBook(at index: Int) {
-        guard index < shelfBooks.count && index >= 0 else { return}
+        guard index < shelfBooks.count && index >= 0 else { return }
         Task {
             if let book = await localBooksManager.removeBook(with: index) {
                 log("🗑️ 已删除《\(book.title)》")
@@ -120,7 +163,6 @@ class BookStoreViewController: UIViewController {
                 log("🗑️ 删除图书失败，index \(index)")
             }
         }
-        
     }
 
     // MARK: - Actions
@@ -174,6 +216,20 @@ extension BookStoreViewController: UICollectionViewDataSource, UICollectionViewD
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         let book = shelfBooks[indexPath.item]
+        guard book.downloadState == .downloaded else {
+            let stateText: String
+            switch book.downloadState {
+            case .waiting: stateText = "等待下载"
+            case .downloading: stateText = "下载中(\(Int(book.downloadProgress * 100))%)"
+            case .failed: stateText = "下载失败"
+            case .downloaded: stateText = ""
+            }
+            log("⚠️ 《\(book.title)》\(stateText)，暂时无法阅读")
+            let alert = UIAlertController(title: "无法阅读", message: "图书\(stateText)，请等待下载完成", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "好的", style: .default))
+            present(alert, animated: true)
+            return
+        }
         log("📖 打开《\(book.title)》")
         let readingVC = BookReadingViewController(book: book, localBooksManager: localBooksManager)
         readingVC.onLog = { [weak self] message in
@@ -194,6 +250,8 @@ private class BookShelfCell: UICollectionViewCell {
     private let titleLabel = UILabel()
     private let deleteButton = UIButton(type: .system)
     private let stateLabel = UILabel()
+    private let progressView = UIProgressView(progressViewStyle: .default)
+    private let overlayView = UIView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -212,6 +270,16 @@ private class BookShelfCell: UICollectionViewCell {
         coverImageView.backgroundColor = .systemGray5
         coverImageView.translatesAutoresizingMaskIntoConstraints = false
 
+        overlayView.backgroundColor = UIColor.black.withAlphaComponent(0.4)
+        overlayView.layer.cornerRadius = 6
+        overlayView.translatesAutoresizingMaskIntoConstraints = false
+        overlayView.isHidden = true
+
+        progressView.progressTintColor = .systemGreen
+        progressView.trackTintColor = UIColor.white.withAlphaComponent(0.3)
+        progressView.translatesAutoresizingMaskIntoConstraints = false
+        progressView.isHidden = true
+
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
         titleLabel.textAlignment = .center
         titleLabel.textColor = .label
@@ -228,6 +296,8 @@ private class BookShelfCell: UICollectionViewCell {
         stateLabel.translatesAutoresizingMaskIntoConstraints = false
 
         contentView.addSubview(coverImageView)
+        contentView.addSubview(overlayView)
+        contentView.addSubview(progressView)
         contentView.addSubview(titleLabel)
         contentView.addSubview(deleteButton)
         contentView.addSubview(stateLabel)
@@ -237,6 +307,15 @@ private class BookShelfCell: UICollectionViewCell {
             coverImageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             coverImageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             coverImageView.heightAnchor.constraint(equalToConstant: 120),
+
+            overlayView.topAnchor.constraint(equalTo: coverImageView.topAnchor),
+            overlayView.leadingAnchor.constraint(equalTo: coverImageView.leadingAnchor),
+            overlayView.trailingAnchor.constraint(equalTo: coverImageView.trailingAnchor),
+            overlayView.bottomAnchor.constraint(equalTo: coverImageView.bottomAnchor),
+
+            progressView.leadingAnchor.constraint(equalTo: coverImageView.leadingAnchor, constant: 4),
+            progressView.trailingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: -4),
+            progressView.bottomAnchor.constraint(equalTo: coverImageView.bottomAnchor, constant: -6),
 
             deleteButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: -4),
             deleteButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: 4),
@@ -259,10 +338,7 @@ private class BookShelfCell: UICollectionViewCell {
 
     func configure(with book: Book) {
         titleLabel.text = book.title
-        stateLabel.text = book.readState == .readed ? "已读" : "未读"
-        stateLabel.textColor = book.readState == .readed ? .systemGreen : .secondaryLabel
 
-        // 使用颜色块模拟封面，用首字母作为标识
         coverImageView.image = nil
         coverImageView.backgroundColor = coverColor(for: book.id)
 
@@ -280,6 +356,37 @@ private class BookShelfCell: UICollectionViewCell {
             initial.centerXAnchor.constraint(equalTo: coverImageView.centerXAnchor),
             initial.centerYAnchor.constraint(equalTo: coverImageView.centerYAnchor),
         ])
+
+        switch book.downloadState {
+        case .waiting:
+            overlayView.isHidden = false
+            progressView.isHidden = false
+            progressView.progress = 0
+            stateLabel.text = "等待下载"
+            stateLabel.textColor = .secondaryLabel
+        case .downloading:
+            overlayView.isHidden = false
+            progressView.isHidden = false
+            progressView.progress = book.downloadProgress
+            stateLabel.text = "下载中 \(Int(book.downloadProgress * 100))%"
+            stateLabel.textColor = .systemBlue
+        case .downloaded:
+            overlayView.isHidden = true
+            progressView.isHidden = true
+            stateLabel.text = book.readState == .readed ? "已读" : "未读"
+            stateLabel.textColor = book.readState == .readed ? .systemGreen : .secondaryLabel
+        case .failed:
+            overlayView.isHidden = false
+            progressView.isHidden = true
+            stateLabel.text = "下载失败"
+            stateLabel.textColor = .systemRed
+        }
+    }
+
+    /// 仅更新进度条，避免全量刷新 Cell
+    func updateProgress(_ progress: Float) {
+        progressView.progress = progress
+        stateLabel.text = "下载中 \(Int(progress * 100))%"
     }
 
     private func coverColor(for id: String) -> UIColor {

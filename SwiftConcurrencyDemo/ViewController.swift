@@ -17,6 +17,7 @@ class ViewController: UIViewController {
         ("10. AsyncSequence", "AsyncStream、倒计时、股票行情、通知桥接", AsyncSequenceViewController.self),
         ("11. 综合实战", "图片搜索: 防抖+并发下载+Actor缓存+取消", ImageSearchViewController.self),
         ("12. 综合实战:书城", "书城", BookStoreViewController.self),
+        ("13. nonisolated 深入", "5大场景理解 nonisolated 的作用", NonisolatedViewController.self),
     ]
 
     override func viewDidLoad() {

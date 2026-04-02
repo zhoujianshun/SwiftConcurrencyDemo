@@ -8,24 +8,70 @@
 enum BookAddResult {
     case added
     case alreadyExists
-    case failed(Error) // 携带错误对象
+    case failed(Error)
 }
 
 actor LocalBooksManager {
     private var cache: [Book] = []
     private let persistence = BookPersistenceManager()
+    private let downloadManager = BookDownloadManager()
     private var isLoaded = false
+    private var downloadTasks: [String: Task<Void, Never>] = [:]
+    
+    /// 进度更新回调 (bookId, progress)
+    var onBookProgressUpdated: (@Sendable (String, Float) -> Void)?
+    /// 下载状态变更回调 (bookId, state)
+    var onBookDownloadStateChanged: (@Sendable (String, BookDownloadState) -> Void)?
     
     // 单例
     static let shared = LocalBooksManager()
     
     private init() {}
     
+    /// 设置下载回调（便捷方法）
+    func setCallbacks(
+        onProgress: (@Sendable (String, Float) -> Void)?,
+        onStateChanged: (@Sendable (String, BookDownloadState) -> Void)?
+    ) {
+        onBookProgressUpdated = onProgress
+        onBookDownloadStateChanged = onStateChanged
+    }
+    
     /// 确保从磁盘加载过数据，首次调用时从文件读取，之后走内存
     private func ensureLoaded() async {
         guard !isLoaded else { return }
         cache = await persistence.load()
+        // 将上次中途退出的 .downloading 状态重置为 .waiting
+        for i in cache.indices {
+           var item = cache[i]
+            // 1.使用 下面 模式匹配 的方式. if case
+            // 2. 重写 nonisolated static func ==
+            // 3. nonisolated 修饰枚举，让它脱离
+//           if item.downloadState == .downloading {
+//               item.downloadState = .waiting
+//               item.downloadProgress = 0
+//               cache[i] = item
+//           }
+            
+            // 方式1模式匹配
+            if case .downloading = item.downloadState {
+                item.downloadState = .waiting
+                item.downloadProgress = 0
+                cache[i] = item
+            }
+        }
         isLoaded = true
+        // 方式3  重写 nonisolated static func ==
+        // 对 .waiting 状态的图书自动重新启动下载
+        for book in cache where .waiting == book.downloadState   {
+            startDownload(bookId: book.id)
+        }
+        
+//        for book in cache {
+//            if case .waiting = book.downloadState {
+//                startDownload(bookId: book.id)
+//            }
+//        }
     }
     
     /// 将当前内存数据持久化到磁盘
@@ -40,12 +86,6 @@ actor LocalBooksManager {
     
     // MARK: - 查询图书
 
-    ///
-    /// 获取书籍
-    /// - Parameter index:书籍索引
-    ///
-    /// - Returns: 书籍
-    ///
     func getBook(with index: Int) async -> Book? {
         await ensureLoaded()
         if cache.isEmpty || index >= cache.count || index < 0 {
@@ -54,10 +94,6 @@ actor LocalBooksManager {
         return cache[index]
     }
     
-    /// 获取书籍
-    /// - Parameter bookId: 书籍ID
-    /// - Returns: 书籍
-    ///
     func getBook(with bookId: String) async -> Book? {
         await ensureLoaded()
         return cache.first(where: { $0.id == bookId })
@@ -70,25 +106,23 @@ actor LocalBooksManager {
     
     // MARK: - 添加图书
 
-    /// 添加书籍
-    /// - Parameter book: 书籍
-    ///
     func addBook(book: Book) async -> BookAddResult {
         await ensureLoaded()
-        // 如果图书已存在，不需要添加
         if let _ = cache.firstIndex(where: { $0.id == book.id }) {
             return .alreadyExists
         }
         do {
-            // 模拟网络请求
             try await NetworkService.simulateWork(seconds: 2, label: "加载接口")
             // 必须要再次检查，await 挂起时，其他任务可以进入 actor，状态可能已变
             if let _ = cache.firstIndex(where: { $0.id == book.id }) {
                 return .alreadyExists
             }
-            // 如果图书不存在，则添加到缓存
-            cache.append(book)
+            var newBook = book
+            newBook.downloadState = .waiting
+            newBook.downloadProgress = 0
+            cache.append(newBook)
             await saveToDisk()
+            startDownload(bookId: newBook.id)
             return .added
         } catch {
             return .failed(error)
@@ -97,12 +131,9 @@ actor LocalBooksManager {
 
     // MARK: - 删除图书
 
-    /// 删除书籍
-    /// - Parameter bookId: 书籍ID
-    /// - Returns: 删除的书籍
-    ///
     func removeBook(with bookId: String) async -> Book? {
         await ensureLoaded()
+        cancelDownload(bookId: bookId)
         if let index = cache.firstIndex(where: { $0.id == bookId }) {
             let removed = cache.remove(at: index)
             await saveToDisk()
@@ -111,15 +142,13 @@ actor LocalBooksManager {
         return nil
     }
     
-    /// 删除书籍
-    /// - Parameter index: 书籍索引
-    /// - Returns: 删除的书籍
-    ///
     func removeBook(with index: Int) async -> Book? {
         await ensureLoaded()
         if cache.isEmpty || index >= cache.count || index < 0 {
             return nil
         }
+        let bookId = cache[index].id
+        cancelDownload(bookId: bookId)
         let removed = cache.remove(at: index)
         await saveToDisk()
         return removed
@@ -127,8 +156,6 @@ actor LocalBooksManager {
     
     // MARK: - 获取全部图书
 
-    /// 获取所有书籍
-    /// - Returns: 所有书籍
     func getAllBooks() async -> [Book] {
         await ensureLoaded()
         return cache
@@ -136,20 +163,18 @@ actor LocalBooksManager {
     
     // MARK: - 清空书架
 
-    /// 清空所有书籍
     func removeAllBooks() async {
         await ensureLoaded()
+        for task in downloadTasks.values {
+            task.cancel()
+        }
+        downloadTasks.removeAll()
         cache.removeAll()
         await saveToDisk()
     }
     
     // MARK: - 编辑图书
 
-    /// 编辑书籍
-    /// - Parameter bookId: 书籍ID
-    /// - Parameter readState: 阅读状态
-    /// - Returns: 编辑的书籍
-    ///
     func updateBook(bookId: String, readState: BookReadState) async -> Book? {
         await ensureLoaded()
         if let bookIndex = getBookIndex(with: bookId) {
@@ -160,5 +185,60 @@ actor LocalBooksManager {
             return book
         }
         return nil
+    }
+    
+    // MARK: - 下载管理
+    
+    /// 启动模拟下载，消费 AsyncStream 更新进度
+    private func startDownload(bookId: String) {
+        guard downloadTasks[bookId] == nil else { return }
+        
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let stream = await self.downloadManager.download(bookId: bookId)
+            
+            // 标记为下载中
+            await self.updateDownloadState(bookId: bookId, state: .downloading, progress: 0)
+            
+            for await progress in stream {
+                guard !Task.isCancelled else { break }
+                await self.updateDownloadProgress(bookId: bookId, progress: progress)
+            }
+            
+            guard !Task.isCancelled else { return }
+            // 下载完成
+            await self.updateDownloadState(bookId: bookId, state: .downloaded, progress: 1.0)
+            await self.saveToDisk()
+            await self.cleanupDownloadTask(bookId: bookId)
+        }
+        downloadTasks[bookId] = task
+    }
+    
+    /// 取消下载
+    private func cancelDownload(bookId: String) {
+        downloadTasks[bookId]?.cancel()
+        downloadTasks.removeValue(forKey: bookId)
+    }
+    
+    /// 更新下载进度（内存中 + 通知回调）
+    private func updateDownloadProgress(bookId: String, progress: Float) {
+        if let index = getBookIndex(with: bookId) {
+            cache[index].downloadProgress = progress
+            onBookProgressUpdated?(bookId, progress)
+        }
+    }
+    
+    /// 更新下载状态（内存中 + 通知回调）
+    private func updateDownloadState(bookId: String, state: BookDownloadState, progress: Float) {
+        if let index = getBookIndex(with: bookId) {
+            cache[index].downloadState = state
+            cache[index].downloadProgress = progress
+            onBookDownloadStateChanged?(bookId, state)
+        }
+    }
+    
+    /// 下载完成后清理 task 引用
+    private func cleanupDownloadTask(bookId: String) {
+        downloadTasks.removeValue(forKey: bookId)
     }
 }

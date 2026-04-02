@@ -7,7 +7,7 @@ enum NetworkService {
 
     // MARK: - Models
 
-    struct Post: Codable, Sendable {
+    nonisolated struct Post: Codable, Sendable {
         let userId: Int
         let id: Int
         let title: String
@@ -52,7 +52,6 @@ enum NetworkService {
     }
 
     static func fetchUser(id: Int) async throws -> User {
-
         let url = URL(string: "\(baseURL)/users/\(id)")!
         let (data, _) = try await URLSession.shared.data(from: url)
         return try JSONDecoder().decode(User.self, from: data)

@@ -64,7 +64,7 @@ class MainActorViewController: UIViewController {
         statusLabel.text = "状态：加载中..."
 
         Task.detached {
-            await self.log("   detached 任务开始 — \(Thread.current)")
+//            await self.log("   detached 任务开始 — \(Thread.current)")
             // 模拟后台工作
             let result = try await NetworkService.fetchPost(id: 5)
 
@@ -153,7 +153,7 @@ class MainActorViewController: UIViewController {
             try await Task.sleep(for: .seconds(0.5))
             // 这里仍然在 MainActor 上（Task 继承了 actor 上下文）
             statusLabel.text = "状态：Task{} 内更新（安全 ✅）"
-            log("   Task {} 内更新 — \(Thread.current)")
+//            log("   Task {} 内更新 — \(Thread.current)")
         }
 
         // 如果用 Task.detached，必须手动回到 MainActor
